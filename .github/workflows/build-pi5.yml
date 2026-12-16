@@ -1,0 +1,186 @@
+name: Build Arch Linux ARM for Raspberry Pi 5
+
+on:
+  push:
+    branches: [main, build/pi5-arm64-image]
+    paths:
+      - .github/workflows/build-pi5.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y curl gnupg fdisk dosfstools e2fsprogs util-linux xz-utils
+      - name: Download and verify upstream Pi 3/4 AArch64 root filesystem
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          mkdir -p "$RUNNER_TEMP/pi5"
+          cd "$RUNNER_TEMP/pi5"
+          archive=ArchLinuxARM-rpi-aarch64-latest.tar.gz
+          ok=0
+          for mirror in https://os.archlinuxarm.org http://os.archlinuxarm.org http://ca.us.mirror.archlinuxarm.org; do
+            if curl -fL --retry 2 --connect-timeout 20 --max-time 900 -o "$archive" "$mirror/os/$archive" &&
+               curl -fL --retry 2 --connect-timeout 20 --max-time 60 -o "$archive.sig" "$mirror/os/$archive.sig"; then
+              ok=1
+              break
+            fi
+          done
+          test "$ok" = 1
+          export GNUPGHOME="$PWD/gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          fingerprint=68B3537F39A313B3E574D06777193F152BDBE6A6
+          gpg --batch --keyserver hkps://keyserver.ubuntu.com --recv-keys "$fingerprint" ||
+            gpg --batch --keyserver hkps://keys.openpgp.org --recv-keys "$fingerprint"
+          gpg --batch --status-fd 1 --verify "$archive.sig" "$archive" > signature-status.txt
+          awk -v fp="$fingerprint" '$2=="VALIDSIG" && ($3==fp || $NF==fp) {ok=1} END{exit !ok}' signature-status.txt
+      - name: Assemble Pi 5 image
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/build-pi5.sh" <<'BUILDER'
+          #!/usr/bin/env bash
+          set -Eeuo pipefail
+          export LC_ALL=C
+          [[ $(uname -m) == aarch64 ]]
+          archive=$1
+          output=$2
+          root=$(mktemp -d)
+          image="$output/ArchLinuxARM-RPi5-aarch64.img"
+          loop=''
+          cleanup() {
+            rc=$?
+            trap - EXIT
+            set +e
+            if mountpoint -q "$root"; then
+              umount -R "$root" || exit 1
+            fi
+            if [[ -n $loop ]]; then losetup -d "$loop" || exit 1; fi
+            rmdir "$root"
+            if [[ $rc != 0 ]]; then rm -f "$image"; fi
+            exit "$rc"
+          }
+          trap cleanup EXIT
+          mkdir -p "$output"
+          test ! -e "$image"
+          truncate -s 8G "$image"
+          sfdisk "$image" <<'PARTITIONS'
+          label: dos
+          unit: sectors
+
+          start=2048, size=1048576, type=c, bootable
+          start=1050624, type=83
+          PARTITIONS
+          loop=$(losetup --find --show --partscan "$image")
+          bootdev="$loop"p1
+          rootdev="$loop"p2
+          for ((i=0;i<50;i++)); do
+            [[ -b $bootdev && -b $rootdev ]] && break
+            sleep 0.2
+          done
+          [[ -b $bootdev && -b $rootdev ]]
+          mkfs.vfat -F 32 -n ALARMBOOT "$bootdev"
+          mkfs.ext4 -F -L ALARMROOT "$rootdev"
+          mount "$rootdev" "$root"
+          tar --numeric-owner --xattrs --acls -xpf "$archive" -C "$root"
+          for dir in dev proc sys run; do mkdir -p "$root/$dir"; done
+          mount --rbind /dev "$root/dev"; mount --make-rslave "$root/dev"
+          mount -t proc proc "$root/proc"
+          mount --rbind /sys "$root/sys"; mount --make-rslave "$root/sys"
+          mount -t tmpfs -o mode=755 tmpfs "$root/run"
+          if [[ -e $root/etc/resolv.conf || -L $root/etc/resolv.conf ]]; then
+            mv "$root/etc/resolv.conf" "$root/etc/resolv.conf.build-backup"
+          fi
+          cp -L /etc/resolv.conf "$root/etc/resolv.conf"
+          inside() { chroot "$root" /usr/bin/env LC_ALL=C PATH=/usr/bin:/usr/sbin:/bin:/sbin "$@"; }
+          inside /usr/bin/true
+          inside pacman-key --init
+          inside pacman-key --populate archlinuxarm
+          sed -i -E 's/^[[:space:]]*SigLevel[[:space:]]*=.*/SigLevel = Required DatabaseOptional/' "$root/etc/pacman.conf"
+          inside pacman -Sy --noconfirm archlinuxarm-keyring
+          for pkg in linux-aarch64 linux-aarch64-headers uboot-raspberrypi; do
+            if inside pacman -Q "$pkg" >/dev/null 2>&1; then
+              inside pacman -Rdd --noconfirm "$pkg"
+            fi
+          done
+          # Replace the old boot payload rather than mixing U-Boot and Pi native boot files.
+          mv "$root/boot" "$root/boot.original"
+          mkdir "$root/boot"
+          mount "$bootdev" "$root/boot"
+          rootid=$(blkid -s PARTUUID -o value "$rootdev")
+          bootid=$(blkid -s PARTUUID -o value "$bootdev")
+          test -n "$rootid"
+          test -n "$bootid"
+          printf 'PARTUUID=%s / ext4 defaults,noatime 0 1\nPARTUUID=%s /boot vfat defaults 0 2\n' "$rootid" "$bootid" > "$root/etc/fstab"
+          # Do not autodetect the GitHub runner's virtual hardware for the target initramfs.
+          sed -i -E '/^[[:space:]]*HOOKS=/s/\bautodetect\b//g' "$root/etc/mkinitcpio.conf"
+          inside pacman -Syu --noconfirm linux-rpi raspberrypi-bootloader firmware-raspberrypi
+          rm -rf "$root/boot.original"
+          config="$root/boot/config.txt"
+          if [[ ! -s $config ]]; then
+            if [[ -s $config.pacnew ]]; then mv "$config.pacnew" "$config"; else touch "$config"; fi
+          fi
+          sed -i -E '/^[[:space:]]*(kernel|arm_64bit|auto_initramfs|device_tree|armstub|os_prefix)[[:space:]]*=/d; /^[[:space:]]*initramfs[[:space:]]/d' "$config"
+          cat >> "$config" <<'CONFIG'
+
+          [all]
+          arm_64bit=1
+          kernel=kernel8.img
+          auto_initramfs=0
+          initramfs initramfs-linux.img followkernel
+          CONFIG
+          printf 'root=PARTUUID=%s rootfstype=ext4 rw rootwait console=tty1 fsck.repair=yes\n' "$rootid" > "$root/boot/cmdline.txt"
+          sed -i -E '/^[[:space:]]*HOOKS=/s/\bautodetect\b//g' "$root/etc/mkinitcpio.conf"
+          inside mkinitcpio -P
+          for path in kernel8.img bcm2712-rpi-5-b.dtb initramfs-linux.img config.txt cmdline.txt; do
+            [[ -s $root/boot/$path ]] || { echo "Missing boot asset: $path" >&2; exit 1; }
+          done
+          test -d "$root/boot/overlays"
+          inside pacman -Q linux-rpi raspberrypi-bootloader firmware-raspberrypi
+          find "$root/usr/lib/modules" -name modules.dep -print > "$output/module-versions.txt"
+          test -s "$output/module-versions.txt"
+          inside pacman -Dk
+          inside pacman -Q > "$output/packages.txt"
+          inside pacman -Scc --noconfirm
+          : > "$root/etc/machine-id"
+          rm -f "$root"/etc/ssh/ssh_host_*key "$root"/etc/ssh/ssh_host_*key.pub
+          rm -f "$root/etc/resolv.conf"
+          if [[ -e $root/etc/resolv.conf.build-backup || -L $root/etc/resolv.conf.build-backup ]]; then
+            mv "$root/etc/resolv.conf.build-backup" "$root/etc/resolv.conf"
+          else
+            ln -s /run/systemd/resolve/stub-resolv.conf "$root/etc/resolv.conf"
+          fi
+          # Avoid carrying a builder-generated random seed into every image installation.
+          rm -f "$root/var/lib/systemd/random-seed"
+          sync
+          umount -R "$root"
+          losetup -d "$loop"
+          loop=''
+          chown -R "$SUDO_UID:$SUDO_GID" "$output"
+          BUILDER
+          bash -n "$RUNNER_TEMP/build-pi5.sh"
+          mkdir -p output
+          sudo bash "$RUNNER_TEMP/build-pi5.sh" "$RUNNER_TEMP/pi5/ArchLinuxARM-rpi-aarch64-latest.tar.gz" "$PWD/output"
+      - name: Compress image and create checksums
+        working-directory: output
+        run: |
+          sha256sum ArchLinuxARM-RPi5-aarch64.img > ArchLinuxARM-RPi5-aarch64.img.sha256
+          xz -T2 -3 ArchLinuxARM-RPi5-aarch64.img
+          xz -t ArchLinuxARM-RPi5-aarch64.img.xz
+          sha256sum ArchLinuxARM-RPi5-aarch64.img.xz > ArchLinuxARM-RPi5-aarch64.img.xz.sha256
+          printf '%s\n' 'Unofficial Pi 5 conversion of official Arch Linux ARM Pi 3/4 AArch64 rootfs.' 'Hardware boot is not verified by this workflow.' 'Default upstream credentials: alarm/alarm and root/root. Change both immediately before network use.' > README.txt
+      - name: Upload image and manifests
+        uses: actions/upload-artifact@v4
+        with:
+          name: ArchLinuxARM-RPi5-aarch64
+          path: output/
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
