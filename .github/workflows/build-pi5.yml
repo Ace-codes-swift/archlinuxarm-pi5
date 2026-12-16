@@ -2,7 +2,7 @@ name: Build Arch Linux ARM for Raspberry Pi 5
 
 on:
   push:
-    branches: [main, build/pi5-arm64-image]
+    branches: [main, build/pi5-arm64-image, build/fix-image-cleanup]
     paths:
       - .github/workflows/build-pi5.yml
   workflow_dispatch:
@@ -55,16 +55,65 @@ jobs:
           root=$(mktemp -d)
           image="$output/ArchLinuxARM-RPi5-aarch64.img"
           loop=''
+          # Only signal processes whose root is this specific image chroot.
+          chroot_pids() {
+            local p target
+            for p in /proc/[0-9]*/root; do
+              target=$(readlink "$p" 2>/dev/null) || continue
+              if [[ $target == "$root" || $target == "$root/"* ]]; then
+                p="${p#/proc/}"
+                printf '%s\n' "${p%/root}"
+              fi
+            done
+            return 0
+          }
+          stop_chroot() {
+            local -a pids=()
+            local i
+            if [[ -x $root/usr/bin/gpgconf ]]; then
+              chroot "$root" /usr/bin/gpgconf --homedir /etc/pacman.d/gnupg --kill all || true
+            fi
+            for i in {1..10}; do
+              mapfile -t pids < <(chroot_pids)
+              (("${#pids[@]}" == 0)) && return 0
+              kill -TERM "${pids[@]}" 2>/dev/null || true
+              sleep 0.3
+            done
+            mapfile -t pids < <(chroot_pids)
+            if (("${#pids[@]}" > 0)); then
+              kill -KILL "${pids[@]}" 2>/dev/null || true
+            fi
+            for i in {1..10}; do
+              mapfile -t pids < <(chroot_pids)
+              (("${#pids[@]}" == 0)) && return 0
+              sleep 0.3
+            done
+            echo "Processes still active in target chroot: ${pids[*]}" >&2
+            return 1
+          }
+          unmount_image() {
+            local i
+            mountpoint -q "$root" || return 0
+            stop_chroot || return 1
+            sync
+            for i in {1..5}; do
+              if umount -R "$root"; then return 0; fi
+              sleep 1
+            done
+            findmnt -R "$root" >&2 || true
+            echo "Cannot safely unmount image; refusing to publish." >&2
+            return 1
+          }
           cleanup() {
-            rc=$?
+            local rc=$?
             trap - EXIT
             set +e
-            if mountpoint -q "$root"; then
-              umount -R "$root" || exit 1
+            unmount_image || rc=1
+            if [[ -n $loop ]] && ! mountpoint -q "$root"; then
+              losetup -d "$loop" || rc=1
             fi
-            if [[ -n $loop ]]; then losetup -d "$loop" || exit 1; fi
-            rmdir "$root"
-            if [[ $rc != 0 ]]; then rm -f "$image"; fi
+            rmdir "$root" || rc=1
+            if [[ $rc != 0 ]] && ! mountpoint -q "$root"; then rm -f "$image"; fi
             exit "$rc"
           }
           trap cleanup EXIT
@@ -159,15 +208,14 @@ jobs:
           fi
           # Avoid carrying a builder-generated random seed into every image installation.
           rm -f "$root/var/lib/systemd/random-seed"
-          sync
-          umount -R "$root"
+          unmount_image
           losetup -d "$loop"
           loop=''
           chown -R "$SUDO_UID:$SUDO_GID" "$output"
           BUILDER
           bash -n "$RUNNER_TEMP/build-pi5.sh"
           mkdir -p output
-          sudo bash "$RUNNER_TEMP/build-pi5.sh" "$RUNNER_TEMP/pi5/ArchLinuxARM-rpi-aarch64-latest.tar.gz" "$PWD/output"
+          sudo unshare --mount --propagation private bash "$RUNNER_TEMP/build-pi5.sh" "$RUNNER_TEMP/pi5/ArchLinuxARM-rpi-aarch64-latest.tar.gz" "$PWD/output"
       - name: Compress image and create checksums
         working-directory: output
         run: |
